@@ -1,0 +1,1002 @@
+-- CBX HUB | Delta Executor Compatible (Mobile & PC)
+-- Connected to cbx_api_server.py (/api/verify)
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+local HttpService = game:GetService("HttpService")
+
+-- เปลี่ยน URL นี้หากนำไปรันบนเซิร์ฟเวอร์จริงหรือเครื่องอื่น
+local API_URL = "http://127.0.0.1:8080"
+
+local LocalPlayer = Players.LocalPlayer
+local Connections = {}
+local Running = true
+
+-- Safe Parent for Delta / Executors
+local function GetSafeParent()
+	local ok, hui = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and hui then
+		return hui
+	end
+	local okCore, _ = pcall(function()
+		return CoreGui.Name
+	end)
+	if okCore then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = GetSafeParent()
+
+-- Clean up existing instances
+for _, name in ipairs({ "CBXHub_KeyUI", "CBXHub_MainUI" }) do
+	local old = GuiParent:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+end
+
+local function Track(conn)
+	table.insert(Connections, conn)
+	return conn
+end
+
+local function Tween(obj, info, props)
+	local t = TweenService:Create(obj, info, props)
+	t:Play()
+	return t
+end
+
+-- Draggable Helper (Mouse & Touch)
+local function MakeDraggable(dragHandle, targetFrame)
+	local dragging = false
+	local dragStart, startPos
+
+	Track(dragHandle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = targetFrame.Position
+
+			local endConn
+			endConn = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if endConn then
+						endConn:Disconnect()
+					end
+				end
+			end)
+		end
+	end))
+
+	Track(UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			targetFrame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+end
+
+-- Theme Palette
+local Theme = {
+	Bg = Color3.fromRGB(13, 15, 23),
+	Card = Color3.fromRGB(20, 24, 36),
+	Element = Color3.fromRGB(28, 33, 50),
+	Accent = Color3.fromRGB(0, 229, 255),
+	AccentAlt = Color3.fromRGB(124, 77, 255),
+	Text = Color3.fromRGB(240, 244, 255),
+	SubText = Color3.fromRGB(150, 160, 185),
+	Success = Color3.fromRGB(46, 213, 115),
+	Error = Color3.fromRGB(255, 71, 87),
+	Stroke = Color3.fromRGB(48, 56, 82),
+}
+
+local function AddCorner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 10)
+	c.Parent = parent
+	return c
+end
+
+local function AddStroke(parent, color, thickness)
+	local s = Instance.new("UIStroke")
+	s.Color = color or Theme.Stroke
+	s.Thickness = thickness or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = parent
+	return s
+end
+
+local function AddGradient(parent, c1, c2, rotation)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, c1 or Theme.Accent),
+		ColorSequenceKeypoint.new(1, c2 or Theme.AccentAlt),
+	})
+	g.Rotation = rotation or 45
+	g.Parent = parent
+	return g
+end
+
+-- State & Cleanup
+local SavedLighting = {
+	Brightness = Lighting.Brightness,
+	ClockTime = Lighting.ClockTime,
+	FogEnd = Lighting.FogEnd,
+	GlobalShadows = Lighting.GlobalShadows,
+}
+
+local FeatureState = {
+	WalkSpeedEnabled = false,
+	WalkSpeed = 16,
+	JumpPowerEnabled = false,
+	JumpPower = 50,
+	InfiniteJump = false,
+	Noclip = false,
+	Fullbright = false,
+	FOV = 70,
+}
+
+local function CleanupAll()
+	Running = false
+	for _, conn in ipairs(Connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(Connections)
+
+	pcall(function()
+		Lighting.Brightness = SavedLighting.Brightness
+		Lighting.ClockTime = SavedLighting.ClockTime
+		Lighting.FogEnd = SavedLighting.FogEnd
+		Lighting.GlobalShadows = SavedLighting.GlobalShadows
+	end)
+
+	pcall(function()
+		if workspace.CurrentCamera then
+			workspace.CurrentCamera.FieldOfView = 70
+		end
+	end)
+
+	pcall(function()
+		local char = LocalPlayer.Character
+		if char then
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.WalkSpeed = 16
+				hum.JumpPower = 50
+			end
+		end
+	end)
+
+	for _, name in ipairs({ "CBXHub_KeyUI", "CBXHub_MainUI" }) do
+		local g = GuiParent:FindFirstChild(name)
+		if g then
+			g:Destroy()
+		end
+	end
+end
+
+-- ==========================================
+-- MAIN HUB UI
+-- ==========================================
+local function OpenMainHub(verifiedKey)
+	local MainGui = Instance.new("ScreenGui")
+	MainGui.Name = "CBXHub_MainUI"
+	MainGui.ResetOnSpawn = false
+	MainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	MainGui.Parent = GuiParent
+
+	-- Floating Mini Toggle Button (for Mobile / Minimized)
+	local FloatBtn = Instance.new("TextButton")
+	FloatBtn.Name = "FloatToggle"
+	FloatBtn.Size = UDim2.new(0, 52, 0, 52)
+	FloatBtn.Position = UDim2.new(0, 20, 0.5, -26)
+	FloatBtn.BackgroundColor3 = Theme.Card
+	FloatBtn.Text = "CBX"
+	FloatBtn.Font = Enum.Font.GothamBold
+	FloatBtn.TextSize = 14
+	FloatBtn.TextColor3 = Theme.Accent
+	FloatBtn.Visible = false
+	FloatBtn.ZIndex = 20
+	FloatBtn.Parent = MainGui
+	AddCorner(FloatBtn, 26)
+	local floatStroke = AddStroke(FloatBtn, Theme.Accent, 2)
+	AddGradient(floatStroke)
+	MakeDraggable(FloatBtn, FloatBtn)
+
+	-- Main Window
+	local Window = Instance.new("Frame")
+	Window.Name = "MainWindow"
+	Window.Size = UDim2.new(0, 540, 0, 360)
+	Window.Position = UDim2.new(0.5, -270, 0.5, -180)
+	Window.BackgroundColor3 = Theme.Bg
+	Window.ClipsDescendants = true
+	Window.ZIndex = 2
+	Window.Parent = MainGui
+	AddCorner(Window, 14)
+	local winStroke = AddStroke(Window, Theme.Accent, 1.5)
+	AddGradient(winStroke)
+
+	-- Entrance Animation
+	Window.Size = UDim2.new(0, 480, 0, 310)
+	Window.BackgroundTransparency = 0.3
+	Tween(Window, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, 540, 0, 360),
+		BackgroundTransparency = 0,
+	})
+
+	-- TopBar
+	local TopBar = Instance.new("Frame")
+	TopBar.Name = "TopBar"
+	TopBar.Size = UDim2.new(1, 0, 0, 46)
+	TopBar.BackgroundColor3 = Theme.Card
+	TopBar.BorderSizePixel = 0
+	TopBar.ZIndex = 5
+	TopBar.Parent = Window
+	MakeDraggable(TopBar, Window)
+
+	local TopLine = Instance.new("Frame")
+	TopLine.Size = UDim2.new(1, 0, 0, 2)
+	TopLine.Position = UDim2.new(0, 0, 1, -2)
+	TopLine.BorderSizePixel = 0
+	TopLine.ZIndex = 6
+	TopLine.Parent = TopBar
+	AddGradient(TopLine, Theme.Accent, Theme.AccentAlt, 0)
+
+	local TitleLbl = Instance.new("TextLabel")
+	TitleLbl.Size = UDim2.new(0, 180, 1, 0)
+	TitleLbl.Position = UDim2.new(0, 16, 0, 0)
+	TitleLbl.BackgroundTransparency = 1
+	TitleLbl.Text = "CBX HUB"
+	TitleLbl.Font = Enum.Font.GothamBlack
+	TitleLbl.TextSize = 18
+	TitleLbl.TextColor3 = Theme.Text
+	TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	TitleLbl.ZIndex = 6
+	TitleLbl.Parent = TopBar
+
+	local Badge = Instance.new("TextLabel")
+	Badge.Size = UDim2.new(0, 48, 0, 20)
+	Badge.Position = UDim2.new(0, 112, 0.5, -10)
+	Badge.BackgroundColor3 = Theme.Accent
+	Badge.Text = "FREE"
+	Badge.Font = Enum.Font.GothamBold
+	Badge.TextSize = 11
+	Badge.TextColor3 = Theme.Bg
+	Badge.ZIndex = 6
+	Badge.Parent = TopBar
+	AddCorner(Badge, 6)
+	AddGradient(Badge, Theme.Accent, Theme.AccentAlt, 0)
+
+	local MinBtn = Instance.new("TextButton")
+	MinBtn.Size = UDim2.new(0, 28, 0, 28)
+	MinBtn.Position = UDim2.new(1, -68, 0.5, -14)
+	MinBtn.BackgroundColor3 = Theme.Element
+	MinBtn.Text = "-"
+	MinBtn.Font = Enum.Font.GothamBold
+	MinBtn.TextSize = 16
+	MinBtn.TextColor3 = Theme.Text
+	MinBtn.ZIndex = 6
+	MinBtn.Parent = TopBar
+	AddCorner(MinBtn, 8)
+
+	local CloseBtn = Instance.new("TextButton")
+	CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+	CloseBtn.Position = UDim2.new(1, -34, 0.5, -14)
+	CloseBtn.BackgroundColor3 = Theme.Element
+	CloseBtn.Text = "X"
+	CloseBtn.Font = Enum.Font.GothamBold
+	CloseBtn.TextSize = 13
+	CloseBtn.TextColor3 = Theme.Error
+	CloseBtn.ZIndex = 6
+	CloseBtn.Parent = TopBar
+	AddCorner(CloseBtn, 8)
+
+	local function ToggleWindow(state)
+		if state == nil then
+			state = not Window.Visible
+		end
+		Window.Visible = state
+		FloatBtn.Visible = not state
+	end
+
+	Track(MinBtn.MouseButton1Click:Connect(function()
+		ToggleWindow(false)
+	end))
+
+	Track(FloatBtn.MouseButton1Click:Connect(function()
+		ToggleWindow(true)
+	end))
+
+	Track(CloseBtn.MouseButton1Click:Connect(function()
+		CleanupAll()
+	end))
+
+	Track(UserInputService.InputBegan:Connect(function(input, gp)
+		if not gp and input.KeyCode == Enum.KeyCode.RightControl then
+			ToggleWindow()
+		end
+	end))
+
+	-- Sidebar
+	local Sidebar = Instance.new("Frame")
+	Sidebar.Name = "Sidebar"
+	Sidebar.Size = UDim2.new(0, 140, 1, -46)
+	Sidebar.Position = UDim2.new(0, 0, 0, 46)
+	Sidebar.BackgroundColor3 = Theme.Card
+	Sidebar.BorderSizePixel = 0
+	Sidebar.ZIndex = 3
+	Sidebar.Parent = Window
+
+	local SideLayout = Instance.new("UIListLayout")
+	SideLayout.Padding = UDim.new(0, 6)
+	SideLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	SideLayout.Parent = Sidebar
+
+	local SidePad = Instance.new("UIPadding")
+	SidePad.PaddingTop = UDim.new(0, 12)
+	SidePad.Parent = Sidebar
+
+	-- Pages Container
+	local PagesHolder = Instance.new("Frame")
+	PagesHolder.Name = "PagesHolder"
+	PagesHolder.Size = UDim2.new(1, -140, 1, -46)
+	PagesHolder.Position = UDim2.new(0, 140, 0, 46)
+	PagesHolder.BackgroundTransparency = 1
+	PagesHolder.ClipsDescendants = true
+	PagesHolder.ZIndex = 3
+	PagesHolder.Parent = Window
+
+	local Tabs = {}
+
+	local function CreateTab(name)
+		local TabBtn = Instance.new("TextButton")
+		TabBtn.Size = UDim2.new(0, 120, 0, 36)
+		TabBtn.BackgroundColor3 = Theme.Element
+		TabBtn.BackgroundTransparency = 1
+		TabBtn.Text = name
+		TabBtn.Font = Enum.Font.GothamSemibold
+		TabBtn.TextSize = 13
+		TabBtn.TextColor3 = Theme.SubText
+		TabBtn.ZIndex = 4
+		TabBtn.Parent = Sidebar
+		AddCorner(TabBtn, 8)
+
+		local Indicator = Instance.new("Frame")
+		Indicator.Size = UDim2.new(0, 3, 0, 18)
+		Indicator.Position = UDim2.new(0, 4, 0.5, -9)
+		Indicator.BackgroundColor3 = Theme.Accent
+		Indicator.Visible = false
+		Indicator.ZIndex = 5
+		Indicator.Parent = TabBtn
+		AddCorner(Indicator, 2)
+
+		local Page = Instance.new("ScrollingFrame")
+		Page.Name = name .. "_Page"
+		Page.Size = UDim2.new(1, 0, 1, 0)
+		Page.BackgroundTransparency = 1
+		Page.BorderSizePixel = 0
+		Page.ScrollBarThickness = 3
+		Page.ScrollBarImageColor3 = Theme.Accent
+		Page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		Page.CanvasSize = UDim2.new(0, 0, 0, 0)
+		Page.Visible = false
+		Page.ZIndex = 4
+		Page.Parent = PagesHolder
+
+		local PageLayout = Instance.new("UIListLayout")
+		PageLayout.Padding = UDim.new(0, 8)
+		PageLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+		PageLayout.Parent = Page
+
+		local PagePad = Instance.new("UIPadding")
+		PagePad.PaddingTop = UDim.new(0, 12)
+		PagePad.PaddingBottom = UDim.new(0, 12)
+		PagePad.Parent = Page
+
+		local tabObj = { Btn = TabBtn, Page = Page, Indicator = Indicator }
+		table.insert(Tabs, tabObj)
+
+		local function Select()
+			for _, t in ipairs(Tabs) do
+				t.Page.Visible = false
+				t.Indicator.Visible = false
+				Tween(t.Btn, TweenInfo.new(0.2), {
+					BackgroundTransparency = 1,
+					TextColor3 = Theme.SubText,
+				})
+			end
+			Page.Visible = true
+			Indicator.Visible = true
+			Tween(TabBtn, TweenInfo.new(0.2), {
+				BackgroundTransparency = 0,
+				TextColor3 = Theme.Text,
+			})
+		end
+
+		Track(TabBtn.MouseButton1Click:Connect(Select))
+		if #Tabs == 1 then
+			Select()
+		end
+
+		return Page
+	end
+
+	-- UI Element Builders
+	local function AddLabelCard(page, title, subtitle)
+		local Card = Instance.new("Frame")
+		Card.Size = UDim2.new(1, -24, 0, 56)
+		Card.BackgroundColor3 = Theme.Card
+		Card.ZIndex = 4
+		Card.Parent = page
+		AddCorner(Card, 10)
+		AddStroke(Card, Theme.Stroke, 1)
+
+		local T = Instance.new("TextLabel")
+		T.Size = UDim2.new(1, -20, 0, 22)
+		T.Position = UDim2.new(0, 12, 0, 8)
+		T.BackgroundTransparency = 1
+		T.Text = title
+		T.Font = Enum.Font.GothamBold
+		T.TextSize = 14
+		T.TextColor3 = Theme.Text
+		T.TextXAlignment = Enum.TextXAlignment.Left
+		T.ZIndex = 5
+		T.Parent = Card
+
+		local S = Instance.new("TextLabel")
+		S.Size = UDim2.new(1, -20, 0, 18)
+		S.Position = UDim2.new(0, 12, 0, 30)
+		S.BackgroundTransparency = 1
+		S.Text = subtitle
+		S.Font = Enum.Font.Gotham
+		S.TextSize = 12
+		S.TextColor3 = Theme.SubText
+		S.TextXAlignment = Enum.TextXAlignment.Left
+		S.ZIndex = 5
+		S.Parent = Card
+
+		return T, S
+	end
+
+	local function AddButton(page, text, callback)
+		local Btn = Instance.new("TextButton")
+		Btn.Size = UDim2.new(1, -24, 0, 38)
+		Btn.BackgroundColor3 = Theme.Element
+		Btn.Text = text
+		Btn.Font = Enum.Font.GothamSemibold
+		Btn.TextSize = 13
+		Btn.TextColor3 = Theme.Text
+		Btn.ZIndex = 4
+		Btn.Parent = page
+		AddCorner(Btn, 8)
+		AddStroke(Btn, Theme.Stroke, 1)
+
+		Track(Btn.MouseButton1Click:Connect(function()
+			Tween(Btn, TweenInfo.new(0.1), { BackgroundColor3 = Theme.Accent, TextColor3 = Theme.Bg })
+			task.delay(0.15, function()
+				if Btn and Btn.Parent then
+					Tween(Btn, TweenInfo.new(0.2), { BackgroundColor3 = Theme.Element, TextColor3 = Theme.Text })
+				end
+			end)
+			if callback then
+				pcall(callback)
+			end
+		end))
+		return Btn
+	end
+
+	local function AddToggle(page, text, default, callback)
+		local state = default or false
+		local Frame = Instance.new("TextButton")
+		Frame.Size = UDim2.new(1, -24, 0, 40)
+		Frame.BackgroundColor3 = Theme.Card
+		Frame.Text = ""
+		Frame.AutoButtonColor = false
+		Frame.ZIndex = 4
+		Frame.Parent = page
+		AddCorner(Frame, 8)
+		AddStroke(Frame, Theme.Stroke, 1)
+
+		local Lbl = Instance.new("TextLabel")
+		Lbl.Size = UDim2.new(1, -70, 1, 0)
+		Lbl.Position = UDim2.new(0, 12, 0, 0)
+		Lbl.BackgroundTransparency = 1
+		Lbl.Text = text
+		Lbl.Font = Enum.Font.GothamSemibold
+		Lbl.TextSize = 13
+		Lbl.TextColor3 = Theme.Text
+		Lbl.TextXAlignment = Enum.TextXAlignment.Left
+		Lbl.ZIndex = 5
+		Lbl.Parent = Frame
+
+		local Pill = Instance.new("Frame")
+		Pill.Size = UDim2.new(0, 40, 0, 20)
+		Pill.Position = UDim2.new(1, -52, 0.5, -10)
+		Pill.BackgroundColor3 = state and Theme.Accent or Theme.Element
+		Pill.ZIndex = 5
+		Pill.Parent = Frame
+		AddCorner(Pill, 10)
+
+		local Knob = Instance.new("Frame")
+		Knob.Size = UDim2.new(0, 16, 0, 16)
+		Knob.Position = state and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+		Knob.BackgroundColor3 = Theme.Text
+		Knob.ZIndex = 6
+		Knob.Parent = Pill
+		AddCorner(Knob, 8)
+
+		Track(Frame.MouseButton1Click:Connect(function()
+			state = not state
+			Tween(Pill, TweenInfo.new(0.2), { BackgroundColor3 = state and Theme.Accent or Theme.Element })
+			Tween(Knob, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+				Position = state and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8),
+			})
+			if callback then
+				pcall(callback, state)
+			end
+		end))
+	end
+
+	local function AddSlider(page, text, minVal, maxVal, defaultVal, callback)
+		local val = math.clamp(defaultVal or minVal, minVal, maxVal)
+		local Holder = Instance.new("Frame")
+		Holder.Size = UDim2.new(1, -24, 0, 54)
+		Holder.BackgroundColor3 = Theme.Card
+		Holder.ZIndex = 4
+		Holder.Parent = page
+		AddCorner(Holder, 8)
+		AddStroke(Holder, Theme.Stroke, 1)
+
+		local Lbl = Instance.new("TextLabel")
+		Lbl.Size = UDim2.new(0.65, 0, 0, 22)
+		Lbl.Position = UDim2.new(0, 12, 0, 4)
+		Lbl.BackgroundTransparency = 1
+		Lbl.Text = text
+		Lbl.Font = Enum.Font.GothamSemibold
+		Lbl.TextSize = 13
+		Lbl.TextColor3 = Theme.Text
+		Lbl.TextXAlignment = Enum.TextXAlignment.Left
+		Lbl.ZIndex = 5
+		Lbl.Parent = Holder
+
+		local ValLbl = Instance.new("TextLabel")
+		ValLbl.Size = UDim2.new(0.3, -12, 0, 22)
+		ValLbl.Position = UDim2.new(0.7, 0, 0, 4)
+		ValLbl.BackgroundTransparency = 1
+		ValLbl.Text = tostring(val)
+		ValLbl.Font = Enum.Font.GothamBold
+		ValLbl.TextSize = 13
+		ValLbl.TextColor3 = Theme.Accent
+		ValLbl.TextXAlignment = Enum.TextXAlignment.Right
+		ValLbl.ZIndex = 5
+		ValLbl.Parent = Holder
+
+		local TrackBar = Instance.new("Frame")
+		TrackBar.Size = UDim2.new(1, -24, 0, 8)
+		TrackBar.Position = UDim2.new(0, 12, 0, 34)
+		TrackBar.BackgroundColor3 = Theme.Element
+		TrackBar.ZIndex = 5
+		TrackBar.Parent = Holder
+		AddCorner(TrackBar, 4)
+
+		local Fill = Instance.new("Frame")
+		Fill.Size = UDim2.new((val - minVal) / (maxVal - minVal), 0, 1, 0)
+		Fill.BackgroundColor3 = Theme.Accent
+		Fill.ZIndex = 6
+		Fill.Parent = TrackBar
+		AddCorner(Fill, 4)
+		AddGradient(Fill, Theme.Accent, Theme.AccentAlt, 0)
+
+		local sliding = false
+		local function Update(posX)
+			local rel = math.clamp((posX - TrackBar.AbsolutePosition.X) / TrackBar.AbsoluteSize.X, 0, 1)
+			val = math.floor(minVal + (maxVal - minVal) * rel + 0.5)
+			ValLbl.Text = tostring(val)
+			Fill.Size = UDim2.new(rel, 0, 1, 0)
+			if callback then
+				pcall(callback, val)
+			end
+		end
+
+		Track(TrackBar.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = true
+				Update(input.Position.X)
+			end
+		end))
+
+		Track(UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = false
+			end
+		end))
+
+		Track(UserInputService.InputChanged:Connect(function(input)
+			if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				Update(input.Position.X)
+			end
+		end))
+	end
+
+	-- Create Tabs
+	local HomeTab = CreateTab("Home")
+	local PlayerTab = CreateTab("Player")
+	local VisualsTab = CreateTab("Visuals")
+	local SettingsTab = CreateTab("Settings")
+
+	-- Home Tab Content
+	AddLabelCard(HomeTab, "Welcome, " .. LocalPlayer.DisplayName, "Executor: Delta Ready | Status: Verified (24h)")
+	AddLabelCard(HomeTab, "Active Key", verifiedKey)
+	local _, PerfSub = AddLabelCard(HomeTab, "Performance", "FPS: -- | Ping: -- ms")
+
+	AddButton(HomeTab, "Copy Active Key", function()
+		if setclipboard then
+			pcall(setclipboard, verifiedKey)
+		end
+	end)
+
+	-- Live FPS & Ping Update
+	local frameCount = 0
+	local lastCheck = os.clock()
+	Track(RunService.RenderStepped:Connect(function()
+		frameCount += 1
+		local now = os.clock()
+		if now - lastCheck >= 0.5 then
+			local fps = math.floor(frameCount / (now - lastCheck))
+			local ping = 0
+			pcall(function()
+				ping = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+			end)
+			PerfSub.Text = string.format("FPS: %d | Ping: %d ms", fps, ping)
+			frameCount = 0
+			lastCheck = now
+		end
+	end))
+
+	-- Player Tab Content
+	AddToggle(PlayerTab, "Enable Custom WalkSpeed", false, function(on)
+		FeatureState.WalkSpeedEnabled = on
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.WalkSpeed = on and FeatureState.WalkSpeed or 16
+		end
+	end)
+
+	AddSlider(PlayerTab, "WalkSpeed", 16, 150, 16, function(v)
+		FeatureState.WalkSpeed = v
+		if FeatureState.WalkSpeedEnabled then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.WalkSpeed = v
+			end
+		end
+	end)
+
+	AddToggle(PlayerTab, "Enable Custom JumpPower", false, function(on)
+		FeatureState.JumpPowerEnabled = on
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.UseJumpPower = true
+			hum.JumpPower = on and FeatureState.JumpPower or 50
+		end
+	end)
+
+	AddSlider(PlayerTab, "JumpPower", 50, 200, 50, function(v)
+		FeatureState.JumpPower = v
+		if FeatureState.JumpPowerEnabled then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum.UseJumpPower = true
+				hum.JumpPower = v
+			end
+		end
+	end)
+
+	AddToggle(PlayerTab, "Infinite Jump", false, function(on)
+		FeatureState.InfiniteJump = on
+	end)
+
+	AddToggle(PlayerTab, "Noclip", false, function(on)
+		FeatureState.Noclip = on
+	end)
+
+	Track(UserInputService.JumpRequest:Connect(function()
+		if FeatureState.InfiniteJump then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum:ChangeState(Enum.HumanoidStateType.Jumping)
+			end
+		end
+	end))
+
+	Track(RunService.Stepped:Connect(function()
+		if FeatureState.Noclip then
+			local char = LocalPlayer.Character
+			if char then
+				for _, part in ipairs(char:GetDescendants()) do
+					if part:IsA("BasePart") and part.CanCollide then
+						part.CanCollide = false
+					end
+				end
+			end
+		end
+	end))
+
+	Track(LocalPlayer.CharacterAdded:Connect(function(char)
+		local hum = char:WaitForChild("Humanoid", 5)
+		if hum then
+			if FeatureState.WalkSpeedEnabled then
+				hum.WalkSpeed = FeatureState.WalkSpeed
+			end
+			if FeatureState.JumpPowerEnabled then
+				hum.UseJumpPower = true
+				hum.JumpPower = FeatureState.JumpPower
+			end
+		end
+	end))
+
+	-- Visuals Tab Content
+	AddToggle(VisualsTab, "Fullbright", false, function(on)
+		FeatureState.Fullbright = on
+		if on then
+			Lighting.Brightness = 2
+			Lighting.ClockTime = 14
+			Lighting.FogEnd = 100000
+			Lighting.GlobalShadows = false
+		else
+			Lighting.Brightness = SavedLighting.Brightness
+			Lighting.ClockTime = SavedLighting.ClockTime
+			Lighting.FogEnd = SavedLighting.FogEnd
+			Lighting.GlobalShadows = SavedLighting.GlobalShadows
+		end
+	end)
+
+	AddSlider(VisualsTab, "Camera FOV", 50, 120, 70, function(v)
+		FeatureState.FOV = v
+		if workspace.CurrentCamera then
+			workspace.CurrentCamera.FieldOfView = v
+		end
+	end)
+
+	-- Settings Tab Content
+	AddLabelCard(SettingsTab, "UI Toggle Keybind", "PC: RightControl | Mobile: Floating Button")
+	AddButton(SettingsTab, "Minimize UI", function()
+		ToggleWindow(false)
+	end)
+	AddButton(SettingsTab, "Destroy CBX HUB", function()
+		CleanupAll()
+	end)
+end
+
+-- ==========================================
+-- KEY SYSTEM UI (API VERIFICATION)
+-- ==========================================
+local KeyGui = Instance.new("ScreenGui")
+KeyGui.Name = "CBXHub_KeyUI"
+KeyGui.ResetOnSpawn = false
+KeyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+KeyGui.Parent = GuiParent
+
+local KeyFrame = Instance.new("Frame")
+KeyFrame.Name = "KeyWindow"
+KeyFrame.Size = UDim2.new(0, 380, 0, 240)
+KeyFrame.Position = UDim2.new(0.5, -190, 0.5, -120)
+KeyFrame.BackgroundColor3 = Theme.Bg
+KeyFrame.ClipsDescendants = true
+KeyFrame.ZIndex = 2
+KeyFrame.Parent = KeyGui
+AddCorner(KeyFrame, 14)
+local keyStroke = AddStroke(KeyFrame, Theme.Accent, 1.5)
+AddGradient(keyStroke)
+MakeDraggable(KeyFrame, KeyFrame)
+
+-- Entrance Tween
+KeyFrame.Size = UDim2.new(0, 340, 0, 200)
+Tween(KeyFrame, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	Size = UDim2.new(0, 380, 0, 240),
+})
+
+local TopAccent = Instance.new("Frame")
+TopAccent.Size = UDim2.new(1, 0, 0, 3)
+TopAccent.BorderSizePixel = 0
+TopAccent.ZIndex = 3
+TopAccent.Parent = KeyFrame
+AddGradient(TopAccent, Theme.Accent, Theme.AccentAlt, 0)
+
+local KeyClose = Instance.new("TextButton")
+KeyClose.Size = UDim2.new(0, 26, 0, 26)
+KeyClose.Position = UDim2.new(1, -36, 0, 12)
+KeyClose.BackgroundColor3 = Theme.Element
+KeyClose.Text = "X"
+KeyClose.Font = Enum.Font.GothamBold
+KeyClose.TextSize = 12
+KeyClose.TextColor3 = Theme.Error
+KeyClose.ZIndex = 4
+KeyClose.Parent = KeyFrame
+AddCorner(KeyClose, 8)
+
+Track(KeyClose.MouseButton1Click:Connect(function()
+	CleanupAll()
+end))
+
+local KeyTitle = Instance.new("TextLabel")
+KeyTitle.Size = UDim2.new(1, -60, 0, 28)
+KeyTitle.Position = UDim2.new(0, 18, 0, 14)
+KeyTitle.BackgroundTransparency = 1
+KeyTitle.Text = "CBX HUB | KEY SYSTEM"
+KeyTitle.Font = Enum.Font.GothamBlack
+KeyTitle.TextSize = 17
+KeyTitle.TextColor3 = Theme.Text
+KeyTitle.TextXAlignment = Enum.TextXAlignment.Left
+KeyTitle.ZIndex = 3
+KeyTitle.Parent = KeyFrame
+
+local KeySub = Instance.new("TextLabel")
+KeySub.Size = UDim2.new(1, -36, 0, 20)
+KeySub.Position = UDim2.new(0, 18, 0, 44)
+KeySub.BackgroundTransparency = 1
+KeySub.Text = "Enter your 24h key from the CBX website."
+KeySub.Font = Enum.Font.Gotham
+KeySub.TextSize = 12
+KeySub.TextColor3 = Theme.SubText
+KeySub.TextXAlignment = Enum.TextXAlignment.Left
+KeySub.ZIndex = 3
+KeySub.Parent = KeyFrame
+
+local KeyBox = Instance.new("TextBox")
+KeyBox.Size = UDim2.new(1, -36, 0, 42)
+KeyBox.Position = UDim2.new(0, 18, 0, 78)
+KeyBox.BackgroundColor3 = Theme.Card
+KeyBox.Text = ""
+KeyBox.PlaceholderText = "KEY-CBXHUB-XXXXXXXX-FREE"
+KeyBox.Font = Enum.Font.GothamBold
+KeyBox.TextSize = 14
+KeyBox.TextColor3 = Theme.Accent
+KeyBox.PlaceholderColor3 = Theme.SubText
+KeyBox.ClearTextOnFocus = false
+KeyBox.ZIndex = 3
+KeyBox.Parent = KeyFrame
+AddCorner(KeyBox, 10)
+local boxStroke = AddStroke(KeyBox, Theme.Stroke, 1)
+
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, -36, 0, 20)
+StatusLbl.Position = UDim2.new(0, 18, 0, 128)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Text = "Format: KEY-CBXHUB-(8 digits)-FREE"
+StatusLbl.Font = Enum.Font.GothamSemibold
+StatusLbl.TextSize = 12
+StatusLbl.TextColor3 = Theme.SubText
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.ZIndex = 3
+StatusLbl.Parent = KeyFrame
+
+local CopyKeyBtn = Instance.new("TextButton")
+CopyKeyBtn.Size = UDim2.new(0.46, -12, 0, 40)
+CopyKeyBtn.Position = UDim2.new(0, 18, 0, 164)
+CopyKeyBtn.BackgroundColor3 = Theme.Element
+CopyKeyBtn.Text = "Copy Key"
+CopyKeyBtn.Font = Enum.Font.GothamBold
+CopyKeyBtn.TextSize = 13
+CopyKeyBtn.TextColor3 = Theme.Text
+CopyKeyBtn.ZIndex = 3
+CopyKeyBtn.Parent = KeyFrame
+AddCorner(CopyKeyBtn, 10)
+AddStroke(CopyKeyBtn, Theme.Stroke, 1)
+
+local VerifyBtn = Instance.new("TextButton")
+VerifyBtn.Size = UDim2.new(0.54, -28, 0, 40)
+VerifyBtn.Position = UDim2.new(0.46, 10, 0, 164)
+VerifyBtn.BackgroundColor3 = Theme.Accent
+VerifyBtn.Text = "Verify Key"
+VerifyBtn.Font = Enum.Font.GothamBold
+VerifyBtn.TextSize = 14
+VerifyBtn.TextColor3 = Theme.Bg
+VerifyBtn.ZIndex = 3
+VerifyBtn.Parent = KeyFrame
+AddCorner(VerifyBtn, 10)
+AddGradient(VerifyBtn, Theme.Accent, Theme.AccentAlt, 0)
+
+Track(CopyKeyBtn.MouseButton1Click:Connect(function()
+	if setclipboard then
+		pcall(setclipboard, KeyBox.Text)
+	end
+	StatusLbl.TextColor3 = Theme.Accent
+	StatusLbl.Text = "Copied key to clipboard!"
+end))
+
+local function ShakeWindow()
+	local origPos = KeyFrame.Position
+	for _, offset in ipairs({ -8, 8, -5, 5, 0 }) do
+		Tween(KeyFrame, TweenInfo.new(0.05), {
+			Position = UDim2.new(origPos.X.Scale, origPos.X.Offset + offset, origPos.Y.Scale, origPos.Y.Offset),
+		})
+		task.wait(0.05)
+	end
+end
+
+local verifying = false
+Track(VerifyBtn.MouseButton1Click:Connect(function()
+	if verifying then
+		return
+	end
+
+	local inputKey = string.gsub(KeyBox.Text or "", "^%s*(.-)%s*$", "%1")
+	if string.match(inputKey, "^KEY%-CBXHUB%-%d%d%d%d%d%d%d%d%-FREE$") == nil then
+		StatusLbl.TextColor3 = Theme.Error
+		StatusLbl.Text = "Invalid format! Use KEY-CBXHUB-(8 digits)-FREE"
+		boxStroke.Color = Theme.Error
+		ShakeWindow()
+		return
+	end
+
+	verifying = true
+	StatusLbl.TextColor3 = Theme.Accent
+	StatusLbl.Text = "Checking key with API..."
+
+	local ok, response = pcall(function()
+		local url = API_URL .. "/api/verify?key=" .. HttpService:UrlEncode(inputKey)
+		return game:HttpGet(url)
+	end)
+
+	if not ok or not response then
+		verifying = false
+		StatusLbl.TextColor3 = Theme.Error
+		StatusLbl.Text = "Cannot connect to API server!"
+		boxStroke.Color = Theme.Error
+		ShakeWindow()
+		return
+	end
+
+	local decOk, data = pcall(function()
+		return HttpService:JSONDecode(response)
+	end)
+
+	if decOk and type(data) == "table" and data.valid == true then
+		StatusLbl.TextColor3 = Theme.Success
+		StatusLbl.Text = "Key verified! Loading CBX HUB..."
+		boxStroke.Color = Theme.Success
+		task.wait(0.45)
+
+		Tween(KeyFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+			Size = UDim2.new(0, 320, 0, 0),
+			BackgroundTransparency = 1,
+		})
+		task.wait(0.26)
+		KeyGui:Destroy()
+		OpenMainHub(inputKey)
+	else
+		verifying = false
+		local reason = (decOk and type(data) == "table" and data.reason) or "invalid"
+		StatusLbl.TextColor3 = Theme.Error
+		if reason == "expired" then
+			StatusLbl.Text = "Key expired (24h)! Please get a new key."
+		else
+			StatusLbl.Text = "Invalid or unknown key!"
+		end
+		boxStroke.Color = Theme.Error
+		ShakeWindow()
+	end
+end))
